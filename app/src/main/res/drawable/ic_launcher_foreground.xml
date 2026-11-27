@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Sarı Çerçeve -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFD600"
+        android:strokeWidth="2.5"
+        android:pathData="M24,33 H84 A6,6 0 0 1 90,39 V69 A6,6 0 0 1 84,75 H24 A6,6 0 0 1 18,69 V39 A6,6 0 0 1 24,33 Z" />
+
+    <!-- M Harfi -->
+    <path
+        android:fillColor="#FFD600"
+        android:pathData="M23,65 V43 H28 L33.5,54.5 L39,43 H44 V65 H39.5 V50.5 L34.8,60 H32.2 L27.5,50.5 V65 Z" />
+
+    <!-- 3 Rakamı -->
+    <path
+        android:fillColor="#FFD600"
+        android:pathData="M48,43 H62.5 V46.8 L56.8,51.8 C60.5,52.5 63,55.2 63,58.8 C63,62.8 59.6,65.5 54.8,65.5 C50.8,65.5 47.8,63.5 47,60.2 L51.3,59 C51.8,60.7 53.1,61.6 54.9,61.6 C57,61.6 58.4,60.4 58.4,58.6 C58.4,56.7 56.9,55.5 54.4,55.5 H52.4 V52 L57.2,47 H48 Z" />
+
+    <!-- U Harfi -->
+    <path
+        android:fillColor="#FFD600"
+        android:pathData="M67.5,43 H72.2 V56.5 C72.2,59.8 73.8,61.4 76.5,61.4 C79.2,61.4 80.8,59.8 80.8,56.5 V43 H85.5 V56.7 C85.5,62.3 82,65.5 76.5,65.5 C71,65.5 67.5,62.3 67.5,56.7 Z" />
+</vector>
