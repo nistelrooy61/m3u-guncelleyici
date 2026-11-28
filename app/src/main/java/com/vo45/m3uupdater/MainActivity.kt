@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import java.io.File
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -108,13 +109,13 @@ fun buildUpdatedExtinfLine(oldExtinf: String, newName: String, newGroup: String)
 
     prefix = if (groupRegex.containsMatchIn(prefix)) {
         if (newGroup.isNotBlank()) {
-            groupRegex.replace(prefix) { """group-title="${newGroup.replace("\"", "")}"""" }
+            groupRegex.replace(prefix) { """group-title="${newGroup.replace(""", "")}"""" }
         } else {
             groupRegex.replace(prefix, "").replace(Regex("""\s+"""), " ").trim()
         }
     } else {
         if (newGroup.isNotBlank()) {
-            """$prefix group-title="${newGroup.replace("\"", "")}""""
+            """$prefix group-title="${newGroup.replace(""", "")}""""
         } else {
             prefix
         }
@@ -125,7 +126,11 @@ fun buildUpdatedExtinfLine(oldExtinf: String, newName: String, newGroup: String)
 }
 
 fun parseM3uContent(raw: String): ParsedM3u {
-    val lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    val lines = raw.replace("
+", "
+").replace("", "
+").split("
+")
     val headerLines = mutableListOf<String>()
     val entries = mutableListOf<M3uEntry>()
 
@@ -249,16 +254,84 @@ fun normalizeName(name: String): String {
         .replace("SPOTS", "SPORTS")
         .replace(Regex("""\([^)]*\)"""), " ")
         .replace(Regex("""\[[^]]*\]"""), " ")
-        .replace(Regex("""\b(8K|4K|UHD|2K|FHD|HD|SD|1080P|720P|480P|360P|50\s*FPS|25\s*FPS|FEED|BACKUP|YEDEK|UYDU|KUTU|TR|TURKEY|TURKIYE|LIVE|DURING|EVENT)\b"""), " ")
+        .replace(Regex("""(8K|4K|UHD|2K|FHD|HD|SD|1080P|720P|480P|360P|50\s*FPS|25\s*FPS|FEED|BACKUP|YEDEK|UYDU|KUTU|TR|TURKEY|TURKIYE|LIVE|DURING|EVENT)"""), " ")
         .replace(Regex("""[^A-Z0-9]"""), "")
         .trim()
 }
 
+/**
+ * Yayın linkinin içindeki (Worker ?url=... parametresi dahil) gerçek Vavoo yolunu/kimliğini çıkarır.
+ * Örn:
+ *  - https://vavoo-resolver.../?url=https%3A%2F%2Fvavoo.to%2Fplay%2F123456%2Findex.m3u8 -> play/123456
+ *  - https://vavoo.to/play/123456/index.m3u8 -> play/123456
+ *  - https://.../BEIN_SPORTS_1.m3u8 -> beinsports1
+ */
+fun extractStreamIdentityKey(rawUrl: String): String {
+    var url = rawUrl.trim()
+    if (url.isEmpty()) return ""
+
+    // Cloudflare Worker ?url= parametresi varsa çöz
+    val urlParamMatch = Regex("""[?&]url=([^&]+)""", RegexOption.IGNORE_CASE).find(url)
+    if (urlParamMatch != null) {
+        url = try {
+            URLDecoder.decode(urlParamMatch.groupValues[1], "UTF-8")
+        } catch (_: Exception) {
+            urlParamMatch.groupValues[1]
+        }
+    }
+
+    val cleanNoQuery = url.substringBefore('?').substringBefore('#').trimEnd('/')
+
+    // Vavoo /play/<id> veya /live2/play/<id> yapısını yakala
+    val playMatch = Regex("""/play/([^/]+)""", RegexOption.IGNORE_CASE).find(cleanNoQuery)
+    if (playMatch != null) {
+        val playId = playMatch.groupValues[1].trim().lowercase(Locale.ROOT)
+        if (playId.isNotEmpty() && playId != "index.m3u8") {
+            return "play:$playId"
+        }
+    }
+
+    // Genel dosya/son segment adını yakala (index.m3u8, playlist.m3u8 hariç)
+    val lastSeg = cleanNoQuery.substringAfterLast('/')
+        .replace(Regex("""\.(m3u8|ts|mp4)$""", RegexOption.IGNORE_CASE), "")
+        .trim()
+    if (lastSeg.isNotEmpty() &&
+        !lastSeg.equals("index", ignoreCase = true) &&
+        !lastSeg.equals("playlist", ignoreCase = true) &&
+        !lastSeg.equals("manifest", ignoreCase = true)
+    ) {
+        val normSlug = normalizeName(lastSeg)
+        if (normSlug.length >= 4) {
+            return "slug:$normSlug"
+        }
+    }
+
+    return ""
+}
+
+/**
+ * Önce linkin içindeki kanal kimliğinden/adından eşleştirir (böylece M3U içindeki görünen kanal adı
+ * tamamen değiştirilmiş olsa bile doğru kanalı bulur); linkten eşleşme yoksa isimden arar.
+ */
 fun findBestSourceUrl(
-    targetName: String,
+    targetEntry: M3uEntry,
     sourceEntries: List<M3uEntry>,
     usedUrls: Set<String>
 ): String? {
+    // 1. ADIM: Link içindeki Vavoo play ID veya URL slug üzerinden eşleştirme
+    val targetUrlKey = extractStreamIdentityKey(targetEntry.streamUrl)
+    if (targetUrlKey.isNotEmpty()) {
+        sourceEntries.find {
+            extractStreamIdentityKey(it.streamUrl) == targetUrlKey && it.streamUrl !in usedUrls
+        }?.let { return it.streamUrl }
+
+        sourceEntries.find {
+            extractStreamIdentityKey(it.streamUrl) == targetUrlKey
+        }?.let { return it.streamUrl }
+    }
+
+    // 2. ADIM: Kanal isminden eşleştirme (yedek)
+    val targetName = targetEntry.channelName
     val normTarget = normalizeName(targetName)
     if (normTarget.isEmpty()) return null
 
@@ -318,7 +391,7 @@ fun mergeAndSaveM3u(
     val unmatchedNames = mutableListOf<String>()
 
     for (entry in myParsed.entries) {
-        val matchedUrl = findBestSourceUrl(entry.channelName, vavooParsed.entries, usedUrls)
+        val matchedUrl = findBestSourceUrl(entry, vavooParsed.entries, usedUrls)
         val finalUrl = if (!matchedUrl.isNullOrBlank()) {
             updatedCount++
             usedUrls.add(matchedUrl)
@@ -461,7 +534,7 @@ fun M3uUpdaterScreen() {
             Spacer(Modifier.height(4.dp))
             Text(
                 text = if (mainTab == 0) {
-                    "Özel listendeki kanalların sırasını ve gruplarını bozmadan yalnızca yayın linklerini güncel Vavoo listesinden yeniler."
+                    "Özel listendeki kanalları önce link kimliğinden, bulamazsa kanal adından yakalayarak güncel Vavoo listesinden yeniler."
                 } else {
                     "M3U listesi yükleyip kanal sıra numaralarını, isimlerini ve gruplarını düzenleyerek yeni M3U dosyası oluştur."
                 },
