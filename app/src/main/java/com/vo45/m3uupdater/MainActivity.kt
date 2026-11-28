@@ -14,10 +14,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -25,18 +35,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 data class M3uEntry(
+    val uid: Long,
     val extinfLine: String,
     val extraLines: List<String>,
     val channelName: String,
+    val groupTitle: String,
     val streamUrl: String
 )
 
@@ -51,7 +66,8 @@ data class UpdateReport(
     val unchangedCount: Int,
     val savedPathMessage: String,
     val updatedNames: List<String>,
-    val unmatchedNames: List<String>
+    val unmatchedNames: List<String>,
+    val mergedRawContent: String
 )
 
 class MainActivity : ComponentActivity() {
@@ -80,6 +96,34 @@ fun readTextFromUri(context: Context, uri: Uri): String {
     } ?: ""
 }
 
+fun extractGroupTitle(extinfLine: String): String {
+    val regex = Regex("""group-title\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+    return regex.find(extinfLine)?.groupValues?.getOrNull(1)?.trim() ?: ""
+}
+
+fun buildUpdatedExtinfLine(oldExtinf: String, newName: String, newGroup: String): String {
+    val commaIdx = oldExtinf.lastIndexOf(',')
+    var prefix = if (commaIdx >= 0) oldExtinf.substring(0, commaIdx) else oldExtinf
+    val groupRegex = Regex("""group-title\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+
+    prefix = if (groupRegex.containsMatchIn(prefix)) {
+        if (newGroup.isNotBlank()) {
+            groupRegex.replace(prefix) { """group-title="${newGroup.replace("\"", "")}"""" }
+        } else {
+            groupRegex.replace(prefix, "").replace(Regex("""\s+"""), " ").trim()
+        }
+    } else {
+        if (newGroup.isNotBlank()) {
+            """$prefix group-title="${newGroup.replace("\"", "")}""""
+        } else {
+            prefix
+        }
+    }
+
+    val safeName = newName.replace(",", " ").trim().ifEmpty { "Bilinmeyen Kanal" }
+    return "$prefix,$safeName"
+}
+
 fun parseM3uContent(raw: String): ParsedM3u {
     val lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     val headerLines = mutableListOf<String>()
@@ -88,6 +132,7 @@ fun parseM3uContent(raw: String): ParsedM3u {
     var currentExtinf: String? = null
     val extraProps = mutableListOf<String>()
     var seenFirstExtinf = false
+    var uidCounter = 1L
 
     for (rawLine in lines) {
         val line = rawLine.trim()
@@ -114,11 +159,14 @@ fun parseM3uContent(raw: String): ParsedM3u {
                 } else {
                     "Bilinmeyen Kanal"
                 }
+                val grp = extractGroupTitle(currentExtinf)
                 entries.add(
                     M3uEntry(
+                        uid = uidCounter++,
                         extinfLine = currentExtinf,
                         extraLines = extraProps.toList(),
                         channelName = chName,
+                        groupTitle = grp,
                         streamUrl = line
                     )
                 )
@@ -135,10 +183,61 @@ fun parseM3uContent(raw: String): ParsedM3u {
     return ParsedM3u(headerLines = headerLines, entries = entries)
 }
 
-/**
- * Kanal adlarındaki (720P), HD, FHD, 4K, [TR], 50 FPS vb. etiketleri temizleyip
- * iki liste arasında birebir eşleşme anahtarı üretir.
- */
+fun serializeM3u(headerLines: List<String>, entries: List<M3uEntry>): String {
+    val outSb = StringBuilder()
+    val safeHeaders = if (headerLines.none { it.startsWith("#EXTM3U", ignoreCase = true) }) {
+        listOf("#EXTM3U") + headerLines
+    } else {
+        headerLines
+    }
+    for (h in safeHeaders) {
+        outSb.appendLine(h)
+    }
+    for (entry in entries) {
+        val finalExtinf = buildUpdatedExtinfLine(entry.extinfLine, entry.channelName, entry.groupTitle)
+        outSb.appendLine(finalExtinf)
+        for (extra in entry.extraLines) {
+            outSb.appendLine(extra)
+        }
+        outSb.appendLine(entry.streamUrl)
+    }
+    return outSb.toString()
+}
+
+fun writeM3uToDownloads(context: Context, fileName: String, content: String): Pair<Boolean, String> {
+    val contentBytes = content.toByteArray(Charsets.UTF_8)
+    return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "audio/x-mpegurl")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { it.write(contentBytes) }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                Pair(true, "Download/$fileName olarak kaydedildi")
+            } else {
+                Pair(false, "İndirilenler klasörüne yazılamadı!")
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, fileName)
+            outFile.writeBytes(contentBytes)
+            Pair(true, "Download/$fileName olarak kaydedildi")
+        }
+    } catch (e: Exception) {
+        Pair(false, "Kaydetme hatası: ${e.localizedMessage ?: e.javaClass.simpleName}")
+    }
+}
+
 fun normalizeName(name: String): String {
     return name.uppercase(Locale("tr", "TR"))
         .replace("İ", "I")
@@ -155,10 +254,6 @@ fun normalizeName(name: String): String {
         .trim()
 }
 
-/**
- * Çift kanallarda aynı streamUrl'nin tekrar atanmasını önlemek için
- * usedUrls kümesinde olmayan ilk uygun linki seçer; alternatif kalmadıysa ilk eşleşeni döner.
- */
 fun findBestSourceUrl(
     targetName: String,
     sourceEntries: List<M3uEntry>,
@@ -167,17 +262,14 @@ fun findBestSourceUrl(
     val normTarget = normalizeName(targetName)
     if (normTarget.isEmpty()) return null
 
-    // 1. Kullanılmamış birebir aynı ham isim eşleşmesi
     sourceEntries.find {
         it.channelName.equals(targetName, ignoreCase = true) && it.streamUrl !in usedUrls
     }?.let { return it.streamUrl }
 
-    // 2. Kullanılmamış temizlenmiş tam isim eşleşmesi (ör. BEINSPORTS1 == BEINSPORTS1)
     sourceEntries.find {
         normalizeName(it.channelName) == normTarget && it.streamUrl !in usedUrls
     }?.let { return it.streamUrl }
 
-    // 3. Kullanılmamış kapsama eşleşmesi (en az 5 karakterlik isimlerde)
     if (normTarget.length >= 5) {
         sourceEntries.find {
             val cand = normalizeName(it.channelName)
@@ -187,7 +279,6 @@ fun findBestSourceUrl(
         }?.let { return it.streamUrl }
     }
 
-    // 4. Kaynakta başka alternatif kalmadıysa ilk eşleşen linki döndür
     sourceEntries.find { it.channelName.equals(targetName, ignoreCase = true) }?.let {
         return it.streamUrl
     }
@@ -245,40 +336,10 @@ fun mergeAndSaveM3u(
         outSb.appendLine(finalUrl)
     }
 
+    val mergedText = outSb.toString()
     val timestamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
     val fileName = "guncel_liste_$timestamp.m3u"
-    val contentBytes = outSb.toString().toByteArray(Charsets.UTF_8)
-
-    val saveMessage = try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, "audio/x-mpegurl")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                resolver.openOutputStream(uri)?.use { it.write(contentBytes) }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                "Download/$fileName olarak kaydedildi"
-            } else {
-                "İndirilenler klasörüne yazılamadı!"
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
-            outFile.writeBytes(contentBytes)
-            "Download/$fileName olarak kaydedildi"
-        }
-    } catch (e: Exception) {
-        "Kaydetme hatası: ${e.localizedMessage ?: e.javaClass.simpleName}"
-    }
+    val (_, saveMessage) = writeM3uToDownloads(context, fileName, mergedText)
 
     return UpdateReport(
         totalTargetCount = myParsed.entries.size,
@@ -286,7 +347,8 @@ fun mergeAndSaveM3u(
         unchangedCount = unmatchedNames.size,
         savedPathMessage = saveMessage,
         updatedNames = updatedNames,
-        unmatchedNames = unmatchedNames
+        unmatchedNames = unmatchedNames,
+        mergedRawContent = mergedText
     )
 }
 
@@ -294,6 +356,10 @@ fun mergeAndSaveM3u(
 fun M3uUpdaterScreen() {
     val context = LocalContext.current
 
+    // 0: Link Güncelle, 1: Liste Düzenle
+    var mainTab by remember { mutableIntStateOf(0) }
+
+    // --- Link Güncelleme State'leri ---
     var myListName by remember { mutableStateOf<String?>(null) }
     var myListContent by remember { mutableStateOf<String?>(null) }
     var myListCount by remember { mutableIntStateOf(0) }
@@ -304,6 +370,24 @@ fun M3uUpdaterScreen() {
 
     var report by remember { mutableStateOf<UpdateReport?>(null) }
     var showUnmatchedTab by remember { mutableStateOf(false) }
+
+    // --- Liste Düzenleyici State'leri ---
+    var editorFileName by remember { mutableStateOf<String?>(null) }
+    var editorHeaders by remember { mutableStateOf(listOf("#EXTM3U")) }
+    var editorEntries by remember { mutableStateOf<List<M3uEntry>>(emptyList()) }
+    var searchQuery by remember { mutableStateOf("") }
+    var editorSaveBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var editingIndex by remember { mutableStateOf<Int?>(null) }
+
+    fun loadIntoEditor(fileName: String, rawText: String) {
+        val parsed = parseM3uContent(rawText)
+        editorFileName = fileName
+        editorHeaders = parsed.headerLines
+        editorEntries = parsed.entries
+        searchQuery = ""
+        editorSaveBanner = null
+        editingIndex = null
+    }
 
     val myListPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -328,6 +412,16 @@ fun M3uUpdaterScreen() {
             vavooListContent = text
             vavooListCount = parsed.entries.size
             report = null
+        }
+    }
+
+    val editorFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            val text = readTextFromUri(context, it)
+            val name = getFileNameFromUri(context, it)
+            loadIntoEditor(name, text)
         }
     }
 
@@ -358,57 +452,340 @@ fun M3uUpdaterScreen() {
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "M3U Link Güncelleyici",
+                    text = "M3U Link Güncelleyici & Düzenleyici",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp
+                    fontSize = 17.sp
                 )
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Özel listendeki kanalların sırasını ve gruplarını bozmadan yalnızca yayın linklerini güncel Vavoo listesinden yeniler.",
+                text = if (mainTab == 0) {
+                    "Özel listendeki kanalların sırasını ve gruplarını bozmadan yalnızca yayın linklerini güncel Vavoo listesinden yeniler."
+                } else {
+                    "M3U listesi yükleyip kanal sıra numaralarını, isimlerini ve gruplarını düzenleyerek yeni M3U dosyası oluştur."
+                },
                 color = Color(0xFF94A3B8),
                 fontSize = 12.sp
             )
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
 
-            // 1. Kart: Benim Listem
-            Surface(
-                color = cardBg,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+            // Üst Ana Sekmeler: Link Güncelle | Liste Düzenle
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
+                Surface(
+                    onClick = { mainTab = 0 },
+                    color = if (mainTab == 0) accentRed else cardBg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Link Güncelle",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 10.dp)
+                    )
+                }
+                Surface(
+                    onClick = { mainTab = 1 },
+                    color = if (mainTab == 1) brandYellow else cardBg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = if (editorEntries.isNotEmpty()) {
+                            "Liste Düzenle (${editorEntries.size})"
+                        } else {
+                            "Liste Düzenle"
+                        },
+                        color = if (mainTab == 1) Color.Black else Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 10.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            if (mainTab == 0) {
+                // =============================================================
+                // SEKME 1: LİNK GÜNCELLE
+                // =============================================================
+                Surface(
+                    color = cardBg,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "1. Senin Özel Listen (Hedef)",
+                                    color = brandYellow,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = if (myListName != null) {
+                                        "$myListName ($myListCount kanal)"
+                                    } else {
+                                        "Henüz dosya seçilmedi (örn: benimlistem.m3u)"
+                                    },
+                                    color = if (myListName != null) Color.White else Color(0xFF64748B),
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Button(
+                                onClick = { myListPicker.launch(arrayOf("*/*")) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Dosya Seç", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                Surface(
+                    color = cardBg,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "2. Güncel Vavoo Listesi (Kaynak)",
+                                    color = accentBlue,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = if (vavooListName != null) {
+                                        "$vavooListName ($vavooListCount kanal)"
+                                    } else {
+                                        "Henüz dosya seçilmedi (örn: vavoo_tr_....m3u)"
+                                    },
+                                    color = if (vavooListName != null) Color.White else Color(0xFF64748B),
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Button(
+                                onClick = { vavooListPicker.launch(arrayOf("*/*")) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Dosya Seç", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                val canRun = myListContent != null && vavooListContent != null
+                Button(
+                    onClick = {
+                        val myRaw = myListContent ?: return@Button
+                        val vavooRaw = vavooListContent ?: return@Button
+                        report = mergeAndSaveM3u(context, myRaw, vavooRaw)
+                        showUnmatchedTab = false
+                    },
+                    enabled = canRun,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accentRed,
+                        disabledContainerColor = Color(0xFF334155)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Text(
+                        text = "Linkleri Güncelle ve M3U İndir",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                }
+
+                report?.let { rep ->
+                    Spacer(Modifier.height(14.dp))
+                    Surface(
+                        color = Color(0xFF14532D),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = rep.savedPathMessage,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = "Toplam: ${rep.totalTargetCount}  •  Güncellenen: ${rep.updatedCount}  •  Eşleşmeyen: ${rep.unchangedCount}",
+                                        color = Color(0xFFBBF7D0),
+                                        fontSize = 11.5.sp
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = {
+                                        loadIntoEditor(
+                                            fileName = myListName ?: "guncel_liste.m3u",
+                                            rawText = rep.mergedRawContent
+                                        )
+                                        mainTab = 1
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = brandYellow),
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Düzenle",
+                                        color = Color.Black,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            onClick = { showUnmatchedTab = false },
+                            color = if (!showUnmatchedTab) accentBlue else cardBg,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "Güncellenenler (${rep.updatedCount})",
+                                color = if (!showUnmatchedTab) Color.Black else Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
+                            )
+                        }
+                        Surface(
+                            onClick = { showUnmatchedTab = true },
+                            color = if (showUnmatchedTab) brandYellow else cardBg,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "Eşleşmeyenler (${rep.unchangedCount})",
+                                color = if (showUnmatchedTab) Color.Black else Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    val listToShow = if (showUnmatchedTab) rep.unmatchedNames else rep.updatedNames
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(listToShow) { chName ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(cardBg, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = if (showUnmatchedTab) "• $chName (Eski link korundu)" else "✓ $chName",
+                                    color = if (showUnmatchedTab) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // =============================================================
+                // SEKME 2: LİSTE DÜZENLE (SIRA NO + İSİM + GRUP + OKLAR + M3U İNDİR)
+                // =============================================================
+                Surface(
+                    color = cardBg,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "1. Senin Özel Listen (Hedef)",
+                                text = "Düzenlenecek M3U Dosyası",
                                 color = brandYellow,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp
                             )
-                            Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(3.dp))
                             Text(
-                                text = if (myListName != null) {
-                                    "$myListName ($myListCount kanal)"
+                                text = if (editorFileName != null) {
+                                    "$editorFileName (${editorEntries.size} kanal)"
                                 } else {
-                                    "Henüz dosya seçilmedi (örn: benimlistem.m3u)"
+                                    "Henüz M3U dosyası seçilmedi"
                                 },
-                                color = if (myListName != null) Color.White else Color(0xFF64748B),
+                                color = if (editorFileName != null) Color.White else Color(0xFF64748B),
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(Modifier.width(10.dp))
+                        Spacer(Modifier.width(8.dp))
                         Button(
-                            onClick = { myListPicker.launch(arrayOf("*/*")) },
+                            onClick = { editorFilePicker.launch(arrayOf("*/*")) },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
                             shape = RoundedCornerShape(10.dp)
                         ) {
@@ -416,161 +793,403 @@ fun M3uUpdaterScreen() {
                         }
                     }
                 }
-            }
 
-            Spacer(Modifier.height(12.dp))
+                if (editorEntries.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
 
-            // 2. Kart: Güncel Vavoo Listesi
-            Surface(
-                color = cardBg,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    // Arama Kutusu
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text("Kanal veya grup ara...", color = Color(0xFF64748B), fontSize = 13.sp)
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null, tint = Color(0xFF94A3B8))
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Temizle", tint = Color(0xFF94A3B8))
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedContainerColor = cardBg,
+                            unfocusedContainerColor = cardBg,
+                            focusedBorderColor = accentBlue,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.12f)
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    editorSaveBanner?.let { (ok, msg) ->
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            color = if (ok) Color(0xFF14532D) else Color(0xFF7F1D1D),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = msg,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    val filteredIndexed = remember(editorEntries, searchQuery) {
+                        val q = searchQuery.trim().lowercase(Locale("tr", "TR"))
+                        editorEntries.mapIndexedNotNull { idx, item ->
+                            if (q.isEmpty() ||
+                                item.channelName.lowercase(Locale("tr", "TR")).contains(q) ||
+                                item.groupTitle.lowercase(Locale("tr", "TR")).contains(q)
+                            ) {
+                                Pair(idx, item)
+                            } else {
+                                null
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "2. Güncel Vavoo Listesi (Kaynak)",
-                                color = accentBlue,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = if (vavooListName != null) {
-                                    "$vavooListName ($vavooListCount kanal)"
-                                } else {
-                                    "Henüz dosya seçilmedi (örn: vavoo_tr_....m3u)"
-                                },
-                                color = if (vavooListName != null) Color.White else Color(0xFF64748B),
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Button(
-                            onClick = { vavooListPicker.launch(arrayOf("*/*")) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Dosya Seç", color = Color.White, fontSize = 12.sp)
+                        itemsIndexed(filteredIndexed, key = { _, pair -> pair.second.uid }) { _, pair ->
+                            val (masterIdx, item) = pair
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(cardBg, RoundedCornerShape(12.dp))
+                                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                // Sıra Numarası Rozeti
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .width(34.dp)
+                                        .background(brandYellow.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                                        .padding(vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = String.format("%02d", masterIdx + 1),
+                                        color = brandYellow,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+
+                                Spacer(Modifier.width(10.dp))
+
+                                // Kanal Adı ve Grup
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.channelName,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (item.groupTitle.isNotBlank()) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = item.groupTitle,
+                                            color = accentBlue,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+
+                                // Yukarı Taşı Oku
+                                IconButton(
+                                    onClick = {
+                                        if (masterIdx > 0) {
+                                            val m = editorEntries.toMutableList()
+                                            val tmp = m[masterIdx]
+                                            m[masterIdx] = m[masterIdx - 1]
+                                            m[masterIdx - 1] = tmp
+                                            editorEntries = m
+                                            editorSaveBanner = null
+                                        }
+                                    },
+                                    enabled = masterIdx > 0,
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.KeyboardArrowUp,
+                                        contentDescription = "Yukarı",
+                                        tint = if (masterIdx > 0) Color.White else Color.DarkGray
+                                    )
+                                }
+
+                                // Aşağı Taşı Oku
+                                IconButton(
+                                    onClick = {
+                                        if (masterIdx < editorEntries.lastIndex) {
+                                            val m = editorEntries.toMutableList()
+                                            val tmp = m[masterIdx]
+                                            m[masterIdx] = m[masterIdx + 1]
+                                            m[masterIdx + 1] = tmp
+                                            editorEntries = m
+                                            editorSaveBanner = null
+                                        }
+                                    },
+                                    enabled = masterIdx < editorEntries.lastIndex,
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.KeyboardArrowDown,
+                                        contentDescription = "Aşağı",
+                                        tint = if (masterIdx < editorEntries.lastIndex) Color.White else Color.DarkGray
+                                    )
+                                }
+
+                                // Düzenle Butonu (Sıra No + İsim + Grup Penceresini Açar)
+                                IconButton(
+                                    onClick = { editingIndex = masterIdx },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Edit,
+                                        contentDescription = "Düzenle",
+                                        tint = brandYellow,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                // Sil Butonu
+                                IconButton(
+                                    onClick = {
+                                        val m = editorEntries.toMutableList()
+                                        m.removeAt(masterIdx)
+                                        editorEntries = m
+                                        editorSaveBanner = null
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Sil",
+                                        tint = Color(0xFFF87171),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(10.dp))
 
-            // Güncelle ve Download Klasörüne İndir Butonu
-            val canRun = myListContent != null && vavooListContent != null
-            Button(
-                onClick = {
-                    val myRaw = myListContent ?: return@Button
-                    val vavooRaw = vavooListContent ?: return@Button
-                    report = mergeAndSaveM3u(context, myRaw, vavooRaw)
-                    showUnmatchedTab = false
-                },
-                enabled = canRun,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = accentRed,
-                    disabledContainerColor = Color(0xFF334155)
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-            ) {
-                Text(
-                    text = "Linkleri Güncelle ve M3U İndir",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
-            }
-
-            // Sonuç Raporu
-            report?.let { rep ->
-                Spacer(Modifier.height(14.dp))
-                Surface(
-                    color = Color(0xFF14532D),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
+                    // Düzenlenmiş M3U Dosyasını İndir Butonu
+                    Button(
+                        onClick = {
+                            val outM3u = serializeM3u(editorHeaders, editorEntries)
+                            val timestamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+                            val fileName = "duzenlenmis_liste_$timestamp.m3u"
+                            editorSaveBanner = writeM3uToDownloads(context, fileName, outM3u)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = accentRed),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
                         Text(
-                            text = rep.savedPathMessage,
+                            text = "Düzenlenmiş M3U İndir (${editorEntries.size} Kanal)",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
+                            fontSize = 14.sp
                         )
-                        Spacer(Modifier.height(4.dp))
+                    }
+                } else {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
                         Text(
-                            text = "Toplam: ${rep.totalTargetCount}  •  Güncellenen: ${rep.updatedCount}  •  Eşleşmeyen (Eski Link): ${rep.unchangedCount}",
-                            color = Color(0xFFBBF7D0),
-                            fontSize = 12.sp
+                            text = "Yukarıdan bir M3U dosyası seçin veya Link Güncelle sekmesinden güncellediğiniz listeyi buraya aktarın.",
+                            color = Color(0xFF64748B),
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 24.dp)
                         )
                     }
                 }
+            }
+        }
 
-                Spacer(Modifier.height(10.dp))
+        // =====================================================================
+        // DÜZENLEME PENCERESİ (SIRA NUMARASI + KANAL ADI + GRUP)
+        // =====================================================================
+        val targetEditIdx = editingIndex
+        if (targetEditIdx != null && targetEditIdx in editorEntries.indices) {
+            val targetEntry = editorEntries[targetEditIdx]
+            var rankInput by remember(targetEditIdx) { mutableStateOf((targetEditIdx + 1).toString()) }
+            var nameInput by remember(targetEditIdx) { mutableStateOf(targetEntry.channelName) }
+            var groupInput by remember(targetEditIdx) { mutableStateOf(targetEntry.groupTitle) }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(
-                        onClick = { showUnmatchedTab = false },
-                        color = if (!showUnmatchedTab) accentBlue else cardBg,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = "Güncellenenler (${rep.updatedCount})",
-                            color = if (!showUnmatchedTab) Color.Black else Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
-                        )
-                    }
-                    Surface(
-                        onClick = { showUnmatchedTab = true },
-                        color = if (showUnmatchedTab) brandYellow else cardBg,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = "Eşleşmeyenler (${rep.unchangedCount})",
-                            color = if (showUnmatchedTab) Color.Black else Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                val listToShow = if (showUnmatchedTab) rep.unmatchedNames else rep.updatedNames
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
+            Dialog(onDismissRequest = { editingIndex = null }) {
+                Surface(
+                    color = darkBg,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.16f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    items(listToShow) { chName ->
+                    Column(modifier = Modifier.padding(18.dp)) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(cardBg, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (showUnmatchedTab) "• $chName (Eski link korundu)" else "✓ $chName",
-                                color = if (showUnmatchedTab) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
-                                fontSize = 12.sp
+                                text = "Kanalı Düzenle",
+                                color = brandYellow,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 16.sp
                             )
+                            IconButton(
+                                onClick = { editingIndex = null },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Kapat", tint = Color.LightGray)
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+
+                        // Sıra Numarası Kutusu
+                        Text(
+                            text = "Sıra Numarası (1 - ${editorEntries.size})",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = rankInput,
+                            onValueChange = { raw ->
+                                rankInput = raw.filter { it.isDigit() }
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = brandYellow,
+                                unfocusedTextColor = brandYellow,
+                                focusedContainerColor = cardBg,
+                                unfocusedContainerColor = cardBg,
+                                focusedBorderColor = brandYellow,
+                                unfocusedBorderColor = Color.White.copy(alpha = 0.15f)
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(Modifier.height(12.dp))
+
+                        // Kanal Adı Kutusu
+                        Text(
+                            text = "Kanal Adı",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = nameInput,
+                            onValueChange = { nameInput = it },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                                focusedContainerColor = cardBg,
+                                unfocusedContainerColor = cardBg,
+                                focusedBorderColor = accentBlue,
+                                unfocusedBorderColor = Color.White.copy(alpha = 0.15f)
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(Modifier.height(12.dp))
+
+                        // Grup / Kategori Kutusu
+                        Text(
+                            text = "Grup / Kategori",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedTextField(
+                            value = groupInput,
+                            onValueChange = { groupInput = it },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                                focusedContainerColor = cardBg,
+                                unfocusedContainerColor = cardBg,
+                                focusedBorderColor = accentBlue,
+                                unfocusedBorderColor = Color.White.copy(alpha = 0.15f)
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(Modifier.height(18.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = { editingIndex = null },
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("İptal", color = Color.LightGray, fontSize = 13.sp)
+                            }
+                            Button(
+                                onClick = {
+                                    val cleanName = nameInput.trim().ifEmpty { targetEntry.channelName }
+                                    val cleanGroup = groupInput.trim()
+                                    val desiredRank = rankInput.toIntOrNull() ?: (targetEditIdx + 1)
+                                    val targetZeroIdx = (desiredRank - 1).coerceIn(0, editorEntries.lastIndex)
+
+                                    val updatedEntry = targetEntry.copy(
+                                        channelName = cleanName,
+                                        groupTitle = cleanGroup
+                                    )
+                                    val mutable = editorEntries.toMutableList()
+                                    mutable.removeAt(targetEditIdx)
+                                    mutable.add(targetZeroIdx, updatedEntry)
+                                    editorEntries = mutable
+                                    editorSaveBanner = null
+                                    editingIndex = null
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = accentRed),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Kaydet", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
                         }
                     }
                 }
