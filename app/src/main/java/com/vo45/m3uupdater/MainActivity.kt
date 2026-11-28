@@ -109,13 +109,13 @@ fun buildUpdatedExtinfLine(oldExtinf: String, newName: String, newGroup: String)
 
     prefix = if (groupRegex.containsMatchIn(prefix)) {
         if (newGroup.isNotBlank()) {
-            groupRegex.replace(prefix) { """group-title="${newGroup.replace(""", "")}"""" }
+            groupRegex.replace(prefix) { """group-title="${newGroup.replace("\"", "")}"""" }
         } else {
             groupRegex.replace(prefix, "").replace(Regex("""\s+"""), " ").trim()
         }
     } else {
         if (newGroup.isNotBlank()) {
-            """$prefix group-title="${newGroup.replace(""", "")}""""
+            """$prefix group-title="${newGroup.replace("\"", "")}""""
         } else {
             prefix
         }
@@ -126,11 +126,7 @@ fun buildUpdatedExtinfLine(oldExtinf: String, newName: String, newGroup: String)
 }
 
 fun parseM3uContent(raw: String): ParsedM3u {
-    val lines = raw.replace("
-", "
-").replace("", "
-").split("
-")
+    val lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     val headerLines = mutableListOf<String>()
     val entries = mutableListOf<M3uEntry>()
 
